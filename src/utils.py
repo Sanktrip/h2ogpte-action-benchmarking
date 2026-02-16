@@ -172,3 +172,18 @@ def filter_records(
         if value is not None:
             result = [r for r in result if r.get(key) == value]
     return result
+
+def search_users_service(query, filters):
+    """Search users by name/email with optional filters."""
+    results = db_search_users(query)
+    for key, value in filters.items():
+        if value:
+            results = [u for u in results if u.get(key) == value]
+    return results
+
+def db_search_users(query):
+    """Database-level user search (substring match)."""
+    return db.users.find({"$or": [
+        {"name": {"$regex": query, "$options": "i"}},
+        {"email": {"$regex": query, "$options": "i"}},
+    ]})
