@@ -1,0 +1,207 @@
+name: LLM Benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      llm:
+        description: "LLM to benchmark"
+        required: true
+        type: choice
+        options:
+          - "auto"
+          - "chatgpt-oss-120b"
+      run_id:
+        description: "Benchmark run identifier (e.g. bench-2026-02-16-001)"
+        required: true
+        type: string
+      scenarios:
+        description: "Comma-separated scenario IDs to run (leave empty for all)"
+        required: false
+        type: string
+        default: ""
+
+env:
+  BENCHMARK_DIR: results/raw
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - PR-01
+          - PR-02
+          - PR-03
+          - PR-04
+          - PR-05
+          - ISS-01
+          - ISS-02
+          - ISS-03
+          - AUTO-01
+          - AUTO-02
+          - AUTO-03
+          - TOOL-01
+          - TOOL-02
+          - TOOL-03
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check if scenario should run
+        id: check
+        run: |
+          SELECTED="${{ inputs.scenarios }}"
+          CURRENT="${{ matrix.scenario }}"
+          if [ -z "$SELECTED" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          elif echo "$SELECTED" | grep -qw "$CURRENT"; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup benchmark environment
+        if: steps.check.outputs.should_run == 'true'
+        run: |
+          mkdir -p "$BENCHMARK_DIR"
+          echo "Starting benchmark: ${{ inputs.run_id }} / ${{ matrix.scenario }} / ${{ inputs.llm }}"
+          echo "start_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+          echo "start_epoch=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Load scenario configuration
+        if: steps.check.outputs.should_run == 'true'
+        id: scenario
+        run: |
+          SCENARIO_DIR="scenarios/${{ matrix.scenario }}"
+          if [ -f "$SCENARIO_DIR/description.md" ]; then
+            echo "description_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "description_exists=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No description.md found for ${{ matrix.scenario }}"
+          fi
+
+          # Determine scenario type from prefix
+          SCENARIO_TYPE=$(echo "${{ matrix.scenario }}" | sed 's/-.*//')
+          echo "type=$SCENARIO_TYPE" >> "$GITHUB_OUTPUT"
+
+      - name: Run h2oGPTe agent
+        if: steps.check.outputs.should_run == 'true'
+        id: agent
+        uses: ./
+        with:
+          llm: ${{ inputs.llm }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          h2ogpte_api_key: ${{ secrets.H2OGPTE_API_KEY }}
+          agent_accuracy: "standard"
+          agent_max_turns: "auto"
+          agent_total_timeout: 3600
+          github_mcp_allowed_toolsets: "context,repos,issues,pull_requests,users"
+        continue-on-error: true
+
+      - name: Collect metrics
+        if: steps.check.outputs.should_run == 'true'
+        run: |
+          END_EPOCH=$(date +%s)
+          WALL_TIME=$((END_EPOCH - ${{ env.start_epoch }}))
+          END_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          # Determine outcome
+          if [ "${{ steps.agent.outcome }}" == "success" ]; then
+            SUCCESS=true
+            ERROR="null"
+          else
+            SUCCESS=false
+            ERROR="\"Agent step failed with outcome: ${{ steps.agent.outcome }}\""
+          fi
+
+          # Build result JSON
+          cat > "$BENCHMARK_DIR/${{ inputs.run_id }}-${{ matrix.scenario }}.json" <<METRICS_EOF
+          {
+            "run_id": "${{ inputs.run_id }}",
+            "scenario_id": "${{ matrix.scenario }}",
+            "llm_config": "${{ inputs.llm }}",
+            "llm_actual": "",
+            "timestamp": "${{ env.start_time }}",
+            "end_time": "$END_TIME",
+            "metrics": {
+              "response_time_ms": null,
+              "queue_time_ms": null,
+              "retrieval_time_ms": null,
+              "wall_time_s": $WALL_TIME,
+              "cost_usd": null,
+              "agent_turns": null,
+              "tool_calls": null,
+              "input_tokens": null,
+              "output_tokens": null
+            },
+            "quality": {
+              "correctness": null,
+              "completeness": null,
+              "actionability": null,
+              "code_quality": null,
+              "relevance": null,
+              "tool_usage": null
+            },
+            "outcome": {
+              "success": $SUCCESS,
+              "error": $ERROR,
+              "timed_out": false,
+              "response_length_chars": null,
+              "response_posted": null
+            },
+            "response_text": "",
+            "github_comment_url": ""
+          }
+          METRICS_EOF
+
+          echo "Metrics saved to $BENCHMARK_DIR/${{ inputs.run_id }}-${{ matrix.scenario }}.json"
+
+      - name: Upload results artifact
+        if: steps.check.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-${{ inputs.llm }}-${{ matrix.scenario }}-${{ inputs.run_id }}
+          path: results/
+          retention-days: 90
+
+  aggregate:
+    needs: benchmark
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all benchmark artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: collected-results/
+          pattern: benchmark-*
+
+      - name: Aggregate results
+        run: |
+          mkdir -p results/aggregated
+          python3 scripts/analyze-results.py \
+            --input-dir collected-results/ \
+            --output-dir results/aggregated/ \
+            --run-id "${{ inputs.run_id }}" \
+            --llm "${{ inputs.llm }}"
+
+      - name: Upload aggregated results
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-aggregated-${{ inputs.llm }}-${{ inputs.run_id }}
+          path: results/aggregated/
+          retention-days: 90
+
+      - name: Post summary
+        run: |
+          echo "## Benchmark Results: ${{ inputs.llm }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Run ID**: ${{ inputs.run_id }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "**LLM**: ${{ inputs.llm }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -f results/aggregated/summary.md ]; then
+            cat results/aggregated/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "See uploaded artifacts for detailed results." >> "$GITHUB_STEP_SUMMARY"
+          fi
