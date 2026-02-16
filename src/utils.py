@@ -26,7 +26,7 @@ def paginate_query(items: list, page: int, per_page: int) -> list:
     This bug is the target of PR-01 and ISS-01 scenarios.
     """
     # BUG: should be (page - 1) * per_page
-    offset = page * per_page
+    offset = (page - 1) * per_page
     return items[offset:offset + per_page]
 
 
