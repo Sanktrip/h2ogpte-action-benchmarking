@@ -26,7 +26,7 @@ run_cmd() {
 
 setup_pr_scenario() {
   local scenario_id="$1"
-  local branch="scenario/${scenario_id,,}"  # lowercase
+  local branch="scenario/${scenario_id}"  # lowercase
   local title="$2"
   local body="$3"
 
