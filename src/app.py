@@ -145,3 +145,14 @@ def get_user(user_id):
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=True)
+
+# --- User Search Feature (PR-02) ---
+@app.route("/users/search", methods=["GET"])
+def search_users():
+    query = request.args.get("q", "")
+    filters = {
+        "status": request.args.get("status"),
+        "role": request.args.get("role"),
+    }
+    results = search_users_service(query, filters)
+    return jsonify({"users": results, "count": len(results)})
